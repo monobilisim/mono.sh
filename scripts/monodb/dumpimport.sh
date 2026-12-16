@@ -17,34 +17,49 @@
 #   - 0.16.0+ is recommended for additional MariaDB fixes and performance work.
 #
 # Strategy:
+#   - Nothing on the target is dropped. Tables that exist only on the target are
+#     never touched; tables that come from the source are emptied (TRUNCATE) and
+#     reloaded, and created from the source DDL only when missing on the target.
+#     An existing target table keeps its own structure: it must contain every
+#     source column (dumps use complete INSERTs), otherwise that table fails.
 #   - Schema phase: mydumper for dump, mysql client for import using SOURCE charset.
 #     This keeps DDL string literals (COMMENTs, defaults) parseable, which would
 #     otherwise fail with "ERROR 1300: Invalid utf8mb3 character string" on MariaDB
 #     11.x when COMMENTs contain non-UTF-8 bytes (e.g. latin5 in a MySQL 5.5 source).
+#     Only missing tables are created; source views are (re)created.
 #   - Data phase: mydumper/myloader with --set-names=binary for byte-perfect transfer.
 #     Verified by row-level MD5 comparison: every byte of every row is preserved.
-#     PER_TABLE=1 (default): tables are processed one at a time — dump -> load ->
-#     exact row-count check (target COUNT(*) vs rows recorded in mydumper metadata)
+#     Tables are processed one at a time — dump -> TRUNCATE target -> load ->
+#     exact row-count check (target vs rows recorded in mydumper metadata)
 #     -> delete that table's dump. Peak disk usage is one table's dump, not the
 #     whole database. A failed or unverified table keeps its dump and stops the DB;
 #     --resume continues from the first table that is not marked done.
-#   - Objects phase: mydumper for triggers/routines/events.
+#     The target table's triggers are dropped during the load (they would fire for
+#     migrated rows) and restored afterwards. Its AUTO_INCREMENT is kept at
+#     max(target, source) across the TRUNCATE, so rows the application inserts
+#     meanwhile never reuse ids of migrated rows.
+#   - Objects phase: mydumper for triggers/routines/events. Objects present on the
+#     source are replaced with the source version; target-only objects are kept.
 #     We use mydumper here (not mysqldump) because the system-installed mysqldump
 #     is mariadb-dump 11.x, which queries information_schema columns
 #     (e.g. generation_expression) that don't exist on MySQL 5.5 sources, causing
 #     silent empty dumps. mydumper is 5.5-compatible and shares the rest of the
 #     pipeline's tooling.
 #   - Pre-flight discovery: source/target version + flavor + charset detection.
+#   - Phase 2 (--excluded-only): same per-table load for the tables excluded in
+#     phase 1 (DATA_EXCLUDE_REGEX / DATA_EXCLUDE_TABLES) only, meant to run after
+#     the cutover while the application already writes to the target: rows the
+#     application wrote to those tables before the run are removed by the TRUNCATE.
 #
 # Usage:
 #   ./dumpimport.sh                       # all databases
-#   ./dumpimport.sh --only HYS_OTOHASAR   # single database
+#   ./dumpimport.sh --only DB1            # single database
 #   ./dumpimport.sh --only DB1,DB2        # multiple databases
 #   ./dumpimport.sh --resume              # skip databases marked complete
 #   ./dumpimport.sh --dry-run             # log commands without executing
-#   ./dumpimport.sh --skip-verify         # skip post-migration row count verification
 #   ./dumpimport.sh --skip-version-check  # bypass minimum version checks (risky)
 #   ./dumpimport.sh --only-objects        # skip schema and data phases; run objects only
+#   ./dumpimport.sh --excluded-only       # phase 2: data of the excluded tables only
 #   ./dumpimport.sh --help
 
 set -o errexit
@@ -57,21 +72,29 @@ shopt -s inherit_errexit 2>/dev/null || true
 ### ===========================================================================
 
 # --- Connection settings ----------------------------------------------------
-# The script runs ON the source server (chat-app-staging-db-01, 10.100.0.79).
-# Source mysqld binds to 10.100.0.79 only, so "localhost" (unix socket) is used.
+# The script runs ON the target server. On the source, create the migration user
+# for the target's IP (SELECT, SHOW VIEW, TRIGGER, EVENT, PROCESS,
+# REPLICATION CLIENT, LOCK TABLES on *.*) and put its credentials below.
 readonly SRC_HOST="src.x.x.x"
 readonly SRC_USER="src_username"
-readonly SRC_PASS="src_password"
-# Target: MariaDB Galera node mysql1.stage (chat-app-node-05-db-01). root there is
-# localhost-only; use a user that can connect from 10.100.0.79 with ALL on lila_*.
-readonly DST_HOST="dst.x.x.x"
-readonly DST_USER="dst_username"
-readonly DST_PASS="dst_password"
+readonly SRC_PASS="__DOLDUR__"
+# Target: local MariaDB, root over the unix socket; password read from /root/.my.cnf.
+# For a remote target set DST_HOST/DST_USER and replace DST_PASS with a literal.
+readonly DST_HOST="localhost"
+readonly DST_USER="root"
+DST_PASS="$(awk '/^[[:space:]]*password[[:space:]]*=/ { sub(/^[^=]*=[[:space:]]*/, ""); sub(/[[:space:]]+$/, ""); gsub(/^["\047]|["\047]$/, ""); print; exit }' /root/.my.cnf 2>/dev/null || true)"
+readonly DST_PASS
 
 # --- Paths ------------------------------------------------------------------
 readonly LOCAL_DIR="/data/aktarim"
 readonly STATE_DIR="${LOCAL_DIR}/.state"
 readonly LOG_DIR="/var/log/dumpimport"
+# mydumper reads /etc/mydumper.cnf by default. The packaged file has per-flavor
+# sections ([mydumper_mariadb_11], [mydumper_mysql_8], ...) with
+# set-names=utf8mb4,utf8mb4, which overrides --set-names=binary: data files get
+# "SET NAMES utf8mb4" while their bytes are raw source charset (e.g. latin5), and
+# myloader turns every non-ASCII character into '?'. Use an empty defaults file.
+readonly MYDUMPER_DEFAULTS_FILE="${LOCAL_DIR}/.mydumper-empty.cnf"
 
 # --- Database list ----------------------------------------------------------
 # Smaller DB first.
@@ -84,11 +107,11 @@ readonly DB_LIST=(
 # --- Performance tuning (mydumper / myloader) -------------------------------
 # Schema dump threads (small, CPU-bound parsing work). Note: schema IMPORT
 # is sequential via mysql client (charset-aware), not parallel via myloader.
-readonly SCHEMA_THREADS=2
+readonly SCHEMA_THREADS=4
 
 # Data dump/import threads (parallel I/O — main throughput knob)
 # Rule of thumb: equal to or slightly less than the smaller of (source CPU, target CPU)
-readonly DATA_THREADS=2   # source has 2 vCPU; also keeps Galera flow control calm
+readonly DATA_THREADS=4
 
 # Rows per dump file chunk. Larger = fewer files but bigger files; smaller =
 # more parallelism but more overhead. 100k is a balanced default.
@@ -97,6 +120,11 @@ readonly DUMP_ROWS=100000
 # myloader queue size (-q): batches of rows per single INSERT statement on import.
 # Increasing helps throughput, but raises memory pressure and can hit max_allowed_packet.
 readonly LOADER_QUEUE=1000
+
+# Compress per-table data dumps: "" (off), "zstd" or "gzip". myloader decompresses
+# with the same tool, which must be installed. Measured on ISLEM_LOG (zstd): dump
+# ~1.2x data_length uncompressed, ~0.5x compressed.
+readonly DUMP_COMPRESS="zstd"
 
 # Lock mode used by mydumper for thread synchronization.
 # Valid values: AUTO, SAFE_NO_LOCK, FTWRL, LOCK_ALL, GTID, NO_LOCK
@@ -150,27 +178,39 @@ readonly MYDUMPER_VERBOSITY=3
 # if discovery returns the wrong charset for your data.
 readonly SCHEMA_IMPORT_CHARSET="auto"
 
-# --- Disk space safety ------------------------------------------------------
-# Free disk space must be at least source_db_size * DISK_SAFETY_FACTOR
-readonly DISK_SAFETY_FACTOR="1.3"
-
-# --- Per-table mode ---------------------------------------------------------
-# 1 = dump/load/verify one table at a time (disk need = largest table's dump).
-# 0 = original behaviour: dump the whole DB, then load it.
-readonly PER_TABLE=0
+# --- Per-table load ---------------------------------------------------------
 # Delete a table's dump right after its rows are loaded and verified.
-readonly DELETE_DUMP_AFTER_LOAD=0
+readonly DELETE_DUMP_AFTER_LOAD=1
 # If mydumper metadata has no row count for a table, the load cannot be verified.
 # 0 = keep the dump and stop the DB (safe default); 1 = delete it anyway.
 readonly DELETE_UNVERIFIED_DUMPS=0
+# Attempts per table when myloader dies from a signal (e.g. segfault). Each
+# attempt TRUNCATEs the target table first. 1 = no retry.
+readonly MYLOADER_CRASH_RETRIES=3
 # Free space required before dumping a table: data_length * factor
 # (indexes are not dumped; text encoding can exceed data_length).
 readonly TABLE_DISK_SAFETY_FACTOR="1.5"
+# Same, when DUMP_COMPRESS is set.
+readonly TABLE_DISK_SAFETY_FACTOR_COMPRESSED="0.75"
+# Free space required in the target datadir before loading a table:
+# (data_length + index_length) * factor. Checked only when the target runs on
+# this host (DST_HOST localhost/127.0.0.1); dump dir and datadir on one
+# filesystem must fit both.
+readonly DATADIR_SAFETY_FACTOR="1.2"
 
-# --- Verification -----------------------------------------------------------
-# Tolerated row-count drift percentage during verification (0 = strict).
-# information_schema.table_rows is an estimate for InnoDB, so small drift is normal.
-readonly ROW_COUNT_TOLERANCE_PCT=0
+# --- Data exclusion ---------------------------------------------------------
+# Tables whose DATA is not migrated in phase 1: missing ones are created empty,
+# existing ones keep their target rows; triggers and FKs are migrated as usual.
+# Their data is migrated later with --excluded-only (phase 2).
+# Regex is matched against the UPPERCASED table name; empty string disables it.
+# Example for log tables (ISLEM_LOG, RUCU_REQUEST_LOG, LOGIN_LOGS_USER, DI_LOGLAR, ...)
+# without catching KATALOG*, LOGIN_*, *_LOGLA, LOGOSUZ_* etc.:
+#   readonly DATA_EXCLUDE_REGEX='(^|_)LOG(S|LAR)?(_|[0-9]|$)'
+readonly DATA_EXCLUDE_REGEX=''
+# Extra tables to exclude, as "db.table".
+readonly DATA_EXCLUDE_TABLES=(
+    # "db1.big_track_table"
+)
 
 # --- Alarm integration ------------------------------------------------------
 readonly MONOKIT_BIN="/usr/local/bin/monokit"
@@ -206,9 +246,13 @@ MYDUMPER_VERSION_INT=0
 
 DRY_RUN=0
 RESUME=0
-SKIP_VERIFY=0
 SKIP_VERSION_CHECK=0
 ONLY_OBJECTS=0
+EXCLUDED_ONLY=0
+# Phase 2 keeps its own progress next to phase 1's: <db>.excluded/, <db>.excluded.done
+STATE_SUFFIX=""
+# Target datadir when the target runs on this host; empty disables its space check.
+DST_DATADIR=""
 SCRIPT_NAME="$(basename "$0")"
 LOG_FILE=""
 TEE_PID=""
@@ -395,11 +439,14 @@ OPTIONS:
   --only DB[,DB...]      Process only the specified databases
   --resume               Skip databases marked complete in state directory
   --dry-run              Log commands without executing
-  --skip-verify          Skip post-migration row count verification
   --skip-version-check   Bypass minimum version requirements (risky)
   --only-objects         Skip schema and data phases; run only objects phase.
                          Useful when schema/data already migrated and only
                          triggers/routines/events need to be (re-)imported.
+  --excluded-only        Phase 2: migrate only the data of the excluded tables
+                         (DATA_EXCLUDE_REGEX / DATA_EXCLUDE_TABLES): TRUNCATE +
+                         reload each of them (created when missing). Other tables
+                         and the objects are not touched.
   --help, -h             Show this message
 
 Configured databases:
@@ -416,9 +463,9 @@ parse_args() {
                 shift 2 ;;
             --resume)              RESUME=1;             shift ;;
             --dry-run)             DRY_RUN=1;            shift ;;
-            --skip-verify)         SKIP_VERIFY=1;        shift ;;
             --skip-version-check)  SKIP_VERSION_CHECK=1; shift ;;
             --only-objects)        ONLY_OBJECTS=1;       shift ;;
+            --excluded-only)       EXCLUDED_ONLY=1; STATE_SUFFIX=".excluded"; shift ;;
             --help|-h)             usage; exit 0 ;;
             *)
                 log_err "Unknown argument: $1"
@@ -426,6 +473,12 @@ parse_args() {
                 exit 2 ;;
         esac
     done
+
+    if (( EXCLUDED_ONLY )); then
+        (( ONLY_OBJECTS )) && die "--excluded-only and --only-objects cannot be combined"
+        [[ -n "$DATA_EXCLUDE_REGEX" || ${#DATA_EXCLUDE_TABLES[@]} -gt 0 ]] || \
+            die "--excluded-only: no exclusion configured (DATA_EXCLUDE_REGEX / DATA_EXCLUDE_TABLES)"
+    fi
 
     local db
     for db in "${SELECTED_DBS[@]}"; do
@@ -447,6 +500,9 @@ check_dependencies() {
     done
     if ! command -v mysql >/dev/null 2>&1 && ! command -v mariadb >/dev/null 2>&1; then
         missing+=("mysql/mariadb client")
+    fi
+    if [[ -n "$DUMP_COMPRESS" ]]; then
+        command -v "$DUMP_COMPRESS" >/dev/null 2>&1 || missing+=("$DUMP_COMPRESS (DUMP_COMPRESS)")
     fi
     (( ${#missing[@]} == 0 )) || die "Missing commands: ${missing[*]}"
 }
@@ -600,56 +656,202 @@ discover_and_validate() {
     log "Version discovery: OK"
 }
 
-get_db_size_bytes() {
-    local db="$1"
-    src_client -N -B -e "
-        SELECT IFNULL(SUM(data_length + index_length), 0)
-        FROM information_schema.tables
-        WHERE table_schema = '$db';
-    " 2>/dev/null
-}
-
-check_disk_space() {
-    local db="$1"
-    local src_bytes
-    src_bytes="$(get_db_size_bytes "$db")"
-    [[ -n "$src_bytes" && "$src_bytes" -gt 0 ]] || {
-        log_warn "$db: cannot determine source size, skipping disk check"
-        return 0
-    }
-
-    local needed_bytes
-    needed_bytes="$(awk -v s="$src_bytes" -v f="$DISK_SAFETY_FACTOR" 'BEGIN{printf "%.0f", s*f}')"
-
-    local avail_bytes
-    avail_bytes="$(df -B1 --output=avail "$LOCAL_DIR" | tail -n1 | tr -d ' ')"
-
-    local src_human needed_human avail_human
-    src_human="$(numfmt --to=iec --suffix=B "$src_bytes")"
-    needed_human="$(numfmt --to=iec --suffix=B "$needed_bytes")"
-    avail_human="$(numfmt --to=iec --suffix=B "$avail_bytes")"
-
-    log "$db: source=$src_human, required=$needed_human (x$DISK_SAFETY_FACTOR), available=$avail_human"
-
-    if (( avail_bytes < needed_bytes )); then
-        return 1
+# Free space needed for one table: its dump in LOCAL_DIR and, when the target runs
+# on this host, its rows + indexes in the target datadir. When both live on one
+# filesystem the sum must fit. Returns 1 if it does not.
+check_table_space() {
+    local data_bytes="$1" total_bytes="$2" label="$3"
+    local dump_factor="$TABLE_DISK_SAFETY_FACTOR" dump_need db_need=0 avail
+    [[ -n "$DUMP_COMPRESS" ]] && dump_factor="$TABLE_DISK_SAFETY_FACTOR_COMPRESSED"
+    dump_need="$(awk -v s="$data_bytes" -v f="$dump_factor" 'BEGIN{printf "%.0f", s*f}')"
+    if [[ -n "$DST_DATADIR" ]]; then
+        db_need="$(awk -v s="$total_bytes" -v f="$DATADIR_SAFETY_FACTOR" 'BEGIN{printf "%.0f", s*f}')"
     fi
-    return 0
+
+    avail="$(df -B1 --output=avail "$LOCAL_DIR" | tail -n1 | tr -d ' ')"
+    if [[ -n "$DST_DATADIR" && "$(stat -c %d "$LOCAL_DIR")" == "$(stat -c %d "$DST_DATADIR")" ]]; then
+        log "$label: dump+table required=$(numfmt --to=iec --suffix=B $((dump_need + db_need))) (dump x$dump_factor, table x$DATADIR_SAFETY_FACTOR, one filesystem), available=$(numfmt --to=iec --suffix=B "$avail")"
+        (( avail >= dump_need + db_need ))
+        return
+    fi
+
+    log "$label: dump required=$(numfmt --to=iec --suffix=B "$dump_need") (x$dump_factor), available in $LOCAL_DIR=$(numfmt --to=iec --suffix=B "$avail")"
+    (( avail >= dump_need )) || return 1
+    [[ -n "$DST_DATADIR" ]] || return 0
+    avail="$(df -B1 --output=avail "$DST_DATADIR" | tail -n1 | tr -d ' ')"
+    log "$label: table required=$(numfmt --to=iec --suffix=B "$db_need") (x$DATADIR_SAFETY_FACTOR), available in $DST_DATADIR=$(numfmt --to=iec --suffix=B "$avail")"
+    (( avail >= db_need ))
 }
 
-# Returns 1 if LOCAL_DIR has less free space than bytes * factor.
-check_disk_for_bytes() {
-    local bytes="$1" factor="$2" label="$3"
-    local needed avail
-    needed="$(awk -v s="$bytes" -v f="$factor" 'BEGIN{printf "%.0f", s*f}')"
-    avail="$(df -B1 --output=avail "$LOCAL_DIR" | tail -n1 | tr -d ' ')"
-    log "$label: required=$(numfmt --to=iec --suffix=B "$needed") (x$factor), available=$(numfmt --to=iec --suffix=B "$avail")"
-    (( avail >= needed ))
+# mydumper --regex selecting exactly db.tbl. --tables-list must not be used for a
+# single table: mydumper matches it with LIKE, so '_' is a wildcard and T_P also
+# dumps TMP (myloader then dies with SIGTRAP on the mixed dump).
+exact_table_regex() {
+    local esc
+    esc="$(printf '%s.%s' "$1" "$2" | sed -e 's/[][\.^$*+?(){}|/]/\\&/g')"
+    printf '^%s$' "$esc"
+}
+
+### --- Data exclusion -------------------------------------------------------
+
+# Returns 0 if the table's data must not be migrated (structure is still created).
+is_data_excluded() {
+    local db="$1" tbl="$2" entry
+    if [[ -n "$DATA_EXCLUDE_REGEX" && "${tbl^^}" =~ $DATA_EXCLUDE_REGEX ]]; then
+        return 0
+    fi
+    for entry in "${DATA_EXCLUDE_TABLES[@]}"; do
+        [[ "$entry" == "$db.$tbl" ]] && return 0
+    done
+    return 1
+}
+
+### --- Per-table target helpers ---------------------------------------------
+
+# Saves the target triggers defined ON db.tbl as replayable SQL (in action_order)
+# to $file, then drops them, so the load does not fire them for migrated rows.
+# An existing $file comes from an interrupted run whose triggers were never
+# restored: it is reused as is.
+save_and_drop_table_triggers() {
+    local db="$1" tbl="$2" file="$3"
+    if [[ -f "$file" ]]; then
+        log_warn "$db.$tbl: reusing trigger backup of an interrupted run: $file"
+        return 0
+    fi
+
+    local names name meta timing event cs coll mode body n=0
+    names="$(dst_client -N -B -e "
+        SELECT trigger_name FROM information_schema.triggers
+        WHERE event_object_schema = '$db' AND event_object_table = '$tbl'
+        ORDER BY action_timing, event_manipulation, action_order;
+    " </dev/null)" || return 1
+    [[ -n "$names" ]] || return 0
+
+    : > "$file.tmp"
+    while IFS= read -r name; do
+        [[ -n "$name" ]] || continue
+        # '|' keeps empty fields (a tab IFS would collapse an empty sql_mode).
+        meta="$(dst_client -N -B -e "
+            SELECT CONCAT_WS('|', action_timing, event_manipulation, character_set_client,
+                             collation_connection, sql_mode)
+            FROM information_schema.triggers
+            WHERE trigger_schema = '$db' AND trigger_name = '$name';
+        " </dev/null)" || return 1
+        IFS='|' read -r timing event cs coll mode <<< "$meta"
+        # information_schema returns the body as UTF-8; convert it back to the
+        # trigger's client charset so the replay under SET NAMES <cs> is byte-exact.
+        body="$(dst_client -N -B --raw -e "
+            SELECT CONVERT(action_statement USING $cs) FROM information_schema.triggers
+            WHERE trigger_schema = '$db' AND trigger_name = '$name';
+        " </dev/null)" || return 1
+        {
+            printf "SET NAMES %s COLLATE %s;\nSET SESSION sql_mode = '%s';\nDELIMITER ;;\n" "$cs" "$coll" "$mode"
+            printf 'CREATE TRIGGER `%s` %s %s ON `%s` FOR EACH ROW\n%s;;\nDELIMITER ;\n' \
+                "$name" "$timing" "$event" "$tbl" "$body"
+        } >> "$file.tmp"
+        ((n++)) || true
+    done <<< "$names"
+    mv "$file.tmp" "$file"
+
+    while IFS= read -r name; do
+        [[ -n "$name" ]] || continue
+        dst_client -e "DROP TRIGGER IF EXISTS \`$db\`.\`$name\`;" </dev/null || return 1
+    done <<< "$names"
+    log "$db.$tbl: $n trigger(s) saved to $file and dropped for the load"
+}
+
+# Replays a trigger backup written by save_and_drop_table_triggers and removes it.
+# No file (or empty path) = nothing to restore.
+restore_saved_triggers() {
+    local db="$1" file="$2" n
+    [[ -n "$file" && -f "$file" ]] || return 0
+    n="$(grep -c '^CREATE TRIGGER' "$file" || true)"
+    if (( n > 0 )); then
+        dst_client "$db" < "$file" || { log_err "$db: trigger restore failed, SQL kept: $file"; return 1; }
+        log "$db: restored $n trigger(s) from $file"
+    fi
+    rm -f "$file"
+}
+
+# Creates db.tbl on the target from the current source DDL (empty table). Only
+# called for tables missing on the target: nothing is dropped.
+create_table_from_source() {
+    local db="$1" tbl="$2" dir="$3"
+    local lock_mode src_flags=()
+    if (( NO_LOCKS_FLAG )); then lock_mode="NO_LOCK"; else lock_mode="$DUMP_LOCK_MODE"; fi
+    (( KILL_LONG_QUERIES )) && src_flags+=(--kill-long-queries)
+    (( SKIP_DDL_LOCKS )) && src_flags+=(--skip-ddl-locks)
+
+    rm -rf "$dir"
+    mkdir -p "$dir"
+    run mydumper --defaults-file="$MYDUMPER_DEFAULTS_FILE" \
+        --host="$SRC_HOST" --user="$SRC_USER" --password="$SRC_PASS" \
+        --database="$db" --regex="$(exact_table_regex "$db" "$tbl")" --outputdir="$dir" \
+        --clear --no-data \
+        --threads=1 \
+        --sync-thread-lock-mode="$lock_mode" \
+        --long-query-guard="$LONG_QUERY_GUARD" \
+        "${src_flags[@]}" \
+        --trx-tables=0 \
+        -v "$MYDUMPER_VERBOSITY" || return 1
+    adjust_schema_files "$dir"
+    import_schema_with_client "$db" "$dir" "$(resolve_schema_charset)" || return 1
+    rm -rf "$dir"
+}
+
+# Target preparation for one table, after its dump succeeded: create it when it
+# is missing; an existing table is kept as is but must hold every source column
+# (dumps use complete INSERTs, extra target columns get their defaults). Then
+# its triggers are saved and dropped for the load.
+prepare_target_table() {
+    local db="$1" tbl="$2" trig_file="$3" schema_dir="$4"
+    local q src_cols dst_cols missing
+    q="SELECT column_name FROM information_schema.columns
+       WHERE table_schema = '$db' AND table_name = '$tbl' ORDER BY ordinal_position;"
+    src_cols="$(src_client -N -B -e "$q" </dev/null)" || return 1
+    dst_cols="$(dst_client -N -B -e "$q" </dev/null)" || return 1
+
+    if [[ -z "$dst_cols" ]]; then
+        log "$db.$tbl: missing on target — creating it from the source DDL"
+        create_table_from_source "$db" "$tbl" "$schema_dir" || return 1
+    else
+        missing="$(comm -23 <(sort <<< "$src_cols") <(sort <<< "$dst_cols") | paste -sd, -)"
+        if [[ -n "$missing" ]]; then
+            log_err "$db.$tbl: target table lacks source column(s): $missing — table left as is"
+            return 1
+        fi
+    fi
+
+    save_and_drop_table_triggers "$db" "$tbl" "$trig_file"
+}
+
+# Empties db.tbl on the target. For tables with an AUTO_INCREMENT column the
+# counter is set to max(target counter, $src_ai) in the same LOCK TABLES window,
+# so rows the application inserts meanwhile never take ids of migrated rows.
+# Prints that fence (every migrated id is below it); nothing for tables without
+# an AUTO_INCREMENT column.
+truncate_target_table() {
+    local db="$1" tbl="$2" src_ai="$3" ai_col="$4"
+    if [[ -z "$ai_col" ]]; then
+        dst_client -e "SET FOREIGN_KEY_CHECKS=0; TRUNCATE TABLE \`$db\`.\`$tbl\`;" </dev/null
+        return
+    fi
+    dst_client -N -B "$db" -e "
+        LOCK TABLES \`$tbl\` WRITE;
+        SELECT GREATEST(IFNULL(MAX(auto_increment), 1), ${src_ai:-1}) INTO @fence
+          FROM information_schema.tables WHERE table_schema = '$db' AND table_name = '$tbl';
+        SET FOREIGN_KEY_CHECKS = 0;
+        TRUNCATE TABLE \`$tbl\`;
+        SET @ddl = CONCAT('ALTER TABLE \`$tbl\` AUTO_INCREMENT = ', @fence);
+        PREPARE s FROM @ddl; EXECUTE s; DEALLOCATE PREPARE s;
+        UNLOCK TABLES;
+        SELECT @fence;
+    " </dev/null
 }
 
 ### --- State management -----------------------------------------------------
 
-state_file_for() { printf '%s/%s.done' "$STATE_DIR" "$1"; }
+state_file_for() { printf '%s/%s%s.done' "$STATE_DIR" "$1" "$STATE_SUFFIX"; }
 mark_done() {
     local db="$1"
     (( DRY_RUN )) && return 0
@@ -657,7 +859,7 @@ mark_done() {
     date '+%Y-%m-%d %H:%M:%S' > "$(state_file_for "$db")"
 }
 is_done() { [[ -f "$(state_file_for "$1")" ]]; }
-table_state_file()  { printf '%s/%s/%s.done' "$STATE_DIR" "$1" "$2"; }
+table_state_file()  { printf '%s/%s%s/%s.done' "$STATE_DIR" "$1" "$STATE_SUFFIX" "$2"; }
 schema_state_file() { printf '%s/%s/.schema.done' "$STATE_DIR" "$1"; }
 
 ### --- Logging --------------------------------------------------------------
@@ -692,38 +894,13 @@ resolve_schema_charset() {
     fi
 }
 
-# Drop existing tables/views in target DB (idempotency for re-runs).
-drop_existing_tables() {
-    local db="$1"
-    log "$db: dropping existing tables/views in target before schema import"
-    if (( DRY_RUN )); then
-        log "[dry-run] would drop all tables/views in $db"
-        return 0
-    fi
-
-    dst_client -e "CREATE DATABASE IF NOT EXISTS \`$db\`;"
-
-    local drops
-    drops="$(dst_client -N -B -e "
-        SELECT CONCAT('DROP TABLE IF EXISTS \`$db\`.\`', table_name, '\`;')
-        FROM information_schema.tables
-        WHERE table_schema='$db' AND table_type='BASE TABLE';
-        SELECT CONCAT('DROP VIEW IF EXISTS \`$db\`.\`', table_name, '\`;')
-        FROM information_schema.views
-        WHERE table_schema='$db';
-    " 2>/dev/null)"
-
-    if [[ -n "$drops" ]]; then
-        dst_client -e "SET FOREIGN_KEY_CHECKS=0; $drops SET FOREIGN_KEY_CHECKS=1;"
-    fi
-}
-
 # Import schema files using the mysql/mariadb client with the source charset.
 # We bypass myloader for schema import because myloader uses --set-names=binary,
 # which makes MariaDB 11.x reject CREATE TABLE statements whose COMMENT clauses
 # contain non-UTF-8 bytes (e.g. latin5).
 # Per-column CHARSET= clauses in the DDL are honored regardless of session charset.
-# Order: tables -> views -> post-files (FKs).
+# Order: tables -> views -> post-files (FKs). Tables that already exist on the
+# target are skipped (kept with their structure and rows).
 import_schema_with_client() {
     local db="$1"
     local outdir="$2"
@@ -734,14 +911,24 @@ import_schema_with_client() {
 
     shopt -s nullglob
 
-    local table_count=0 table_failed=0 view_count=0 view_failed=0 post_count=0 post_failed=0
-    local f rc
+    local table_count=0 table_failed=0 table_kept=0 view_count=0 view_failed=0 post_count=0 post_failed=0
+    local f rc name existing
+    existing="$(dst_client -N -B -e "
+        SELECT table_name FROM information_schema.tables WHERE table_schema = '$db';
+    " </dev/null)" || { shopt -u nullglob; return 1; }
 
     # 1) Tables
     for f in "$outdir"/*-schema.sql; do
         case "$(basename "$f")" in
             *-schema-create.sql|*-schema-post.sql|*-schema-view.sql|*-schema-triggers.sql) continue ;;
         esac
+        # The file name may be a placeholder (e.g. mydumper_0) for names with
+        # special characters; the CREATE TABLE statement carries the real one.
+        name="$(LC_ALL=C grep -m1 -aoP '^CREATE TABLE `\K[^`]+' "$f" || true)"
+        if [[ -n "$name" ]] && grep -qxF -- "$name" <<< "$existing"; then
+            ((table_kept++)) || true
+            continue
+        fi
         rc=0
         # shellcheck disable=SC2086
         "$client_bin" -h "$DST_HOST" -u "$DST_USER" -p"$DST_PASS" \
@@ -754,7 +941,7 @@ import_schema_with_client() {
             ((table_count++)) || true
         fi
     done
-    log "$db: imported $table_count table schemas (failed: $table_failed)"
+    log "$db: created $table_count missing tables, kept $table_kept existing (failed: $table_failed)"
     if (( table_failed > 0 )); then
         log_err "$db: $table_failed table schemas failed to import — aborting this DB"
         shopt -u nullglob
@@ -809,6 +996,41 @@ import_schema_with_client() {
     return 0
 }
 
+# Rewrites mydumper schema files in $1 for the MariaDB target.
+adjust_schema_files() {
+    local dir="$1"
+    sed -i \
+        -e 's/ENGINE=MyISAM/ENGINE=InnoDB/g' \
+        -e 's/ROW_FORMAT=FIXED/ROW_FORMAT=DYNAMIC/g' \
+        -e 's/ROW_FORMAT=REDUNDANT/ROW_FORMAT=DYNAMIC/g' \
+        -e 's/ROW_FORMAT=COMPACT/ROW_FORMAT=DYNAMIC/g' \
+        -e 's/ENCRYPTION=[^ ]*//g' \
+        -e 's/ TYPE=InnoDB/ ENGINE=InnoDB/g' \
+        -e 's/ TYPE=MyISAM/ ENGINE=InnoDB/g' \
+        -E -e 's/DEFINER=`[^`]+`@`[^`]+`//g' \
+        "$dir"/*.sql 2>/dev/null || true
+    sed -i -E "s/DEFINER='[^']+'@'[^']+'//g" "$dir"/*.sql 2>/dev/null || true
+
+    # Strip mydumper's SET NAMES line so our --default-character-set takes effect.
+    # mydumper writes "/*!40101 SET NAMES <charset>*/;" at the top of each schema
+    # file based on its --set-names setting (or default). When this differs from
+    # what the parser needs to interpret COMMENT bytes, MariaDB 11.x rejects the
+    # CREATE TABLE with "ERROR 1300: Invalid utf8mb3 character string". Removing
+    # this line lets the client's --default-character-set control the session.
+    sed -i -E 's|/\*![0-9]+ +SET NAMES +[a-zA-Z0-9_]+ *\*/;||g' "$dir"/*.sql 2>/dev/null || true
+    sed -i -E 's|^SET NAMES +[a-zA-Z0-9_]+; *$||g' "$dir"/*.sql 2>/dev/null || true
+
+    # Some source tables carry DEFAULT '0000-00-00' columns created before the
+    # source's sql_mode gained NO_ZERO_DATE. mydumper copies the source sql_mode
+    # into each schema file, so MariaDB rejects that DDL (ERROR 1067 Invalid
+    # default value). Drop zero-date/strict modes from that SET SQL_MODE line.
+    sed -i -E "/SET SQL_MODE=/{s/(NO_ZERO_IN_DATE|NO_ZERO_DATE|STRICT_TRANS_TABLES|STRICT_ALL_TABLES|TRADITIONAL),?//g; s/,'/'/;}" "$dir"/*.sql 2>/dev/null || true
+
+    # View files start with DROP TABLE IF EXISTS <view>: a target table of that
+    # name must never be dropped. DROP VIEW IF EXISTS stays (views hold no rows).
+    sed -i '/^DROP TABLE IF EXISTS /d' "$dir"/*-schema-view.sql 2>/dev/null || true
+}
+
 phase_schema() {
     local db="$1"
     local outdir="$LOCAL_DIR/backup/$db-schema"
@@ -829,7 +1051,7 @@ phase_schema() {
     # mydumper writes at the top of each schema file consistent with the actual
     # byte content of COMMENTs and other string literals in the DDL. The data
     # phase still uses --set-names=binary for byte-perfect transfer.
-    run mydumper \
+    run mydumper --defaults-file="$MYDUMPER_DEFAULTS_FILE" \
         --host="$SRC_HOST" --user="$SRC_USER" --password="$SRC_PASS" \
         --database="$db" --outputdir="$outdir" \
         --clear --no-data \
@@ -842,26 +1064,7 @@ phase_schema() {
 
     log "$db: schema sed adjustments"
     if ! (( DRY_RUN )); then
-        sed -i \
-            -e 's/ENGINE=MyISAM/ENGINE=InnoDB/g' \
-            -e 's/ROW_FORMAT=FIXED/ROW_FORMAT=DYNAMIC/g' \
-            -e 's/ROW_FORMAT=REDUNDANT/ROW_FORMAT=DYNAMIC/g' \
-            -e 's/ROW_FORMAT=COMPACT/ROW_FORMAT=DYNAMIC/g' \
-          -e 's/ENCRYPTION=[^ ]*//g' \
-            -e 's/ TYPE=InnoDB/ ENGINE=InnoDB/g' \
-            -e 's/ TYPE=MyISAM/ ENGINE=InnoDB/g' \
-            -E -e 's/DEFINER=`[^`]+`@`[^`]+`//g' \
-            "$outdir"/*.sql 2>/dev/null || true
-        sed -i -E "s/DEFINER='[^']+'@'[^']+'//g" "$outdir"/*.sql 2>/dev/null || true
-
-        # Strip mydumper's SET NAMES line so our --default-character-set takes effect.
-        # mydumper writes "/*!40101 SET NAMES <charset>*/;" at the top of each schema
-        # file based on its --set-names setting (or default). When this differs from
-        # what the parser needs to interpret COMMENT bytes, MariaDB 11.x rejects the
-        # CREATE TABLE with "ERROR 1300: Invalid utf8mb3 character string". Removing
-        # this line lets the client's --default-character-set control the session.
-        sed -i -E 's|/\*![0-9]+ +SET NAMES +[a-zA-Z0-9_]+ *\*/;||g' "$outdir"/*.sql 2>/dev/null || true
-        sed -i -E 's|^SET NAMES +[a-zA-Z0-9_]+; *$||g' "$outdir"/*.sql 2>/dev/null || true
+        adjust_schema_files "$outdir"
     fi
 
     local schema_charset
@@ -869,126 +1072,134 @@ phase_schema() {
     log "$db: schema import using --default-character-set=$schema_charset"
 
     if (( DRY_RUN )); then
-        log "[dry-run] would drop existing tables and import schema files via $schema_charset"
+        log "[dry-run] would create missing tables and (re)create views via $schema_charset"
         return 0
     fi
 
-    drop_existing_tables "$db"
+    dst_client -e "CREATE DATABASE IF NOT EXISTS \`$db\`;" </dev/null || return 1
     import_schema_with_client "$db" "$outdir" "$schema_charset"
-}
-
-### --- Data phase -----------------------------------------------------------
-
-phase_data() {
-    local db="$1"
-    local outdir="$LOCAL_DIR/backup/$db"
-
-    log_step "$db | Step 2/3: Data"
-    alarm "$db - Step 2/3: Data started"
-
-    mkdir -p "$outdir"
-
-    local lock_mode
-    if (( NO_LOCKS_FLAG )); then lock_mode="NO_LOCK"; else lock_mode="$DUMP_LOCK_MODE"; fi
-    log "$db: data dump (rows=$DUMP_ROWS, threads=$DATA_THREADS, lock_mode=$lock_mode)"
-    local src_flags=()
-    (( KILL_LONG_QUERIES )) && src_flags+=(--kill-long-queries)
-    (( SKIP_DDL_LOCKS )) && src_flags+=(--skip-ddl-locks)
-    run mydumper \
-        --host="$SRC_HOST" --user="$SRC_USER" --password="$SRC_PASS" \
-        --database="$db" --outputdir="$outdir" \
-        --no-schemas \
-        --rows="$DUMP_ROWS" \
-        --threads="$DATA_THREADS" \
-        --sync-thread-lock-mode="$lock_mode" \
-        --long-query-guard="$LONG_QUERY_GUARD" \
-        "${src_flags[@]}" \
-        --clear \
-        --set-names=binary \
-        --trx-tables=0 \
-        -v "$MYDUMPER_VERBOSITY"
-
-    log "$db: data import (queue=$LOADER_QUEUE)"
-    run myloader \
-        --host="$DST_HOST" --user="$DST_USER" --password="$DST_PASS" \
-        --database="$db" --directory="$outdir" \
-        --threads="$DATA_THREADS" \
-        -q "$LOADER_QUEUE" \
-        --set-names=binary \
-        -v "$MYDUMPER_VERBOSITY"
 }
 
 # Rows mydumper wrote for a table, from the "rows = N" line under the table's
 # section in the dump's metadata file. The header is compared with quotes
-# stripped, so both [`db`.`table`] and [`db.table`] forms match.
+# stripped, so both [`db`.`table`] and [`db.table`] forms match. Table names that
+# are not filesystem-safe (e.g. containing ':') get a placeholder section such as
+# [`db`.`mydumper_0`] with "real_table_name=<name>"; that form matches too.
 # Prints nothing if absent.
 dumped_row_count() {
     local dir="$1" db="$2" tbl="$3"
     [[ -f "$dir/metadata" ]] || return 0
-    awk -v hdr="[$db.$tbl]" '
-        /^\[/ { h = $0; gsub(/[`"]/, "", h); in_sec = (h == hdr); next }
+    awk -v hdr="[$db.$tbl]" -v dbhdr="[$db." -v tbl="$tbl" '
+        /^\[/ {
+            h = $0; gsub(/[`"]/, "", h)
+            in_sec = (h == hdr); in_db = (index(h, dbhdr) == 1)
+            next
+        }
+        in_db && /^real_table_name[[:space:]]*=/ {
+            v = $0; sub(/^real_table_name[[:space:]]*=[[:space:]]*/, "", v)
+            if (v == tbl) in_sec = 1
+            next
+        }
         in_sec && /^rows[[:space:]]*=/ { sub(/^rows[[:space:]]*=[[:space:]]*/, ""); print; exit }
     ' "$dir/metadata"
 }
 
+### --- Data phase -----------------------------------------------------------
+
 # Per-table data phase: for each table, smallest first:
-#   disk check -> dump -> TRUNCATE target -> load -> exact COUNT(*) check -> delete dump.
+#   disk check -> dump -> prepare target table (create if missing, check columns,
+#   save+drop its triggers) -> TRUNCATE (AUTO_INCREMENT fenced) -> load ->
+#   row-count check -> restore triggers -> delete dump.
 # Any failure keeps that table's dump on disk and stops this DB (later tables are
 # not attempted); --resume skips tables already marked done.
+# Row-count check: dump rows vs target rows below the AUTO_INCREMENT fence, so
+# rows the application inserts during the load (phase 2 after cutover) don't
+# count. Without an AUTO_INCREMENT column it is an exact COUNT(*); in phase 2
+# more target rows than dumped are accepted with a warning for such tables.
+# --excluded-only (phase 2) runs the same loop over the excluded tables only.
 phase_data_per_table() {
     local db="$1"
     local base="$LOCAL_DIR/data/$db"
+    local table_state_dir="$STATE_DIR/$db$STATE_SUFFIX"
 
-    log_step "$db | Step 2/3: Data (per table)"
-    alarm "$db - Step 2/3: Data (per table) started"
+    if (( EXCLUDED_ONLY )); then
+        log_step "$db | Phase 2: excluded tables data (per table)"
+        alarm "$db - Phase 2: excluded tables data started"
+    else
+        log_step "$db | Step 2/3: Data (per table)"
+        alarm "$db - Step 2/3: Data (per table) started"
+    fi
 
     local lock_mode
     if (( NO_LOCKS_FLAG )); then lock_mode="NO_LOCK"; else lock_mode="$DUMP_LOCK_MODE"; fi
     local src_flags=()
     (( KILL_LONG_QUERIES )) && src_flags+=(--kill-long-queries)
     (( SKIP_DDL_LOCKS )) && src_flags+=(--skip-ddl-locks)
+    [[ -n "$DUMP_COMPRESS" ]] && src_flags+=(--compress="$DUMP_COMPRESS")
+    # Column names in every INSERT: the target table keeps its own structure.
+    src_flags+=(--complete-insert)
 
     local tables
     tables="$(src_client -N -B -e "
-        SELECT table_name, data_length
+        SELECT table_name, data_length, data_length + index_length
         FROM information_schema.tables
         WHERE table_schema = '$db' AND table_type = 'BASE TABLE'
         ORDER BY data_length, table_name;
     " </dev/null)" || { log_err "$db: cannot list source tables"; return 1; }
 
+    if (( EXCLUDED_ONLY )); then
+        local line filtered=""
+        while IFS= read -r line; do
+            [[ -n "$line" ]] || continue
+            if is_data_excluded "$db" "${line%%$'\t'*}"; then
+                filtered+="$line"$'\n'
+            fi
+        done <<< "$tables"
+        tables="$filtered"
+    fi
+
     local total
     total="$(grep -c . <<< "$tables" || true)"
-    mkdir -p "$base" "$STATE_DIR/$db"
-    log "$db: $total tables (dump rows=$DUMP_ROWS, threads=$DATA_THREADS, lock_mode=$lock_mode, delete_after_load=$DELETE_DUMP_AFTER_LOAD)"
+    mkdir -p "$base" "$table_state_dir"
+    log "$db: $total tables (dump rows=$DUMP_ROWS, threads=$DATA_THREADS, lock_mode=$lock_mode, compress=${DUMP_COMPRESS:-none}, delete_after_load=$DELETE_DUMP_AFTER_LOAD)"
 
-    local tbl size outdir expected actual idx=0 loaded=0 skipped=0
-    while IFS=$'\t' read -r tbl size; do
+    local tbl size total_size outdir expected actual trig_file src_ai ai_col fence count_sql
+    local idx=0 loaded=0 skipped=0 excluded=0
+    while IFS=$'\t' read -r tbl size total_size; do
         [[ -z "$tbl" ]] && continue
         ((idx++)) || true
         outdir="$base/$tbl"
+        trig_file=""
 
         if (( RESUME )) && [[ -f "$(table_state_file "$db" "$tbl")" ]]; then
             ((skipped++)) || true
             continue
         fi
 
-        log "$db.$tbl [$idx/$total]: data_length=$(numfmt --to=iec --suffix=B "$size")"
-        if ! check_disk_for_bytes "$size" "$TABLE_DISK_SAFETY_FACTOR" "$db.$tbl"; then
-            log_err "$db.$tbl: not enough free space in $LOCAL_DIR for this table's dump — stopping $db"
+        if ! (( EXCLUDED_ONLY )) && is_data_excluded "$db" "$tbl"; then
+            log "$db.$tbl [$idx/$total]: data excluded, target table and rows kept"
+            (( DRY_RUN )) || date '+%Y-%m-%d %H:%M:%S' > "$(table_state_file "$db" "$tbl")"
+            ((excluded++)) || true
+            continue
+        fi
+
+        log "$db.$tbl [$idx/$total]: data_length=$(numfmt --to=iec --suffix=B "$size"), data+index=$(numfmt --to=iec --suffix=B "$total_size")"
+        if ! check_table_space "$size" "$total_size" "$db.$tbl"; then
+            log_err "$db.$tbl: not enough free space for this table — stopping $db"
             return 1
         fi
 
         if (( DRY_RUN )); then
-            log "[dry-run] $db.$tbl: dump -> TRUNCATE target -> load -> verify -> delete $outdir"
+            log "[dry-run] $db.$tbl: dump -> prepare target -> TRUNCATE -> load -> verify -> delete $outdir"
             continue
         fi
 
         rm -rf "$outdir"
         mkdir -p "$outdir"
 
-        run mydumper \
+        run mydumper --defaults-file="$MYDUMPER_DEFAULTS_FILE" \
             --host="$SRC_HOST" --user="$SRC_USER" --password="$SRC_PASS" \
-            --database="$db" --tables-list="$db.$tbl" --outputdir="$outdir" \
+            --database="$db" --regex="$(exact_table_regex "$db" "$tbl")" --outputdir="$outdir" \
             --no-schemas \
             --rows="$DUMP_ROWS" \
             --threads="$DATA_THREADS" \
@@ -1003,35 +1214,89 @@ phase_data_per_table() {
 
         expected="$(dumped_row_count "$outdir" "$db" "$tbl")"
 
-        # A previous attempt may have died mid-load; never append to partial data.
-        dst_client -e "SET FOREIGN_KEY_CHECKS=0; TRUNCATE TABLE \`$db\`.\`$tbl\`;" </dev/null \
-            || { log_err "$db.$tbl: TRUNCATE on target failed (kept: $outdir)"; return 1; }
+        trig_file="$table_state_dir/$tbl.triggers.sql"
+        if ! prepare_target_table "$db" "$tbl" "$trig_file" "$base/.schema-$tbl"; then
+            log_err "$db.$tbl: preparing the target table failed (kept: $outdir)"
+            restore_saved_triggers "$db" "$trig_file" || true
+            return 1
+        fi
 
-        run myloader \
-            --host="$DST_HOST" --user="$DST_USER" --password="$DST_PASS" \
-            --database="$db" --directory="$outdir" \
-            --threads="$DATA_THREADS" \
-            -q "$LOADER_QUEUE" \
-            --set-names=binary \
-            -v "$MYDUMPER_VERBOSITY" \
-            || { log_err "$db.$tbl: load failed (kept: $outdir)"; return 1; }
+        # Read after the dump finished: every dumped id is below the source counter.
+        if ! src_ai="$(src_client -N -B -e "
+                SELECT IFNULL(auto_increment, '') FROM information_schema.tables
+                WHERE table_schema = '$db' AND table_name = '$tbl';" </dev/null)" \
+           || ! ai_col="$(dst_client -N -B -e "
+                SELECT column_name FROM information_schema.columns
+                WHERE table_schema = '$db' AND table_name = '$tbl' AND extra LIKE '%auto_increment%';" </dev/null)"; then
+            log_err "$db.$tbl: cannot read AUTO_INCREMENT info (kept: $outdir)"
+            restore_saved_triggers "$db" "$trig_file" || true
+            return 1
+        fi
 
-        actual="$(dst_client -N -B -e "SELECT COUNT(*) FROM \`$db\`.\`$tbl\`;" </dev/null)" \
-            || { log_err "$db.$tbl: COUNT(*) on target failed (kept: $outdir)"; return 1; }
+        # myloader 1.0.x occasionally segfaults right after start_worker_schema,
+        # independent of the table (same dump loads fine on re-run). Retry only
+        # signal deaths (exit >= 128); SQL errors fail immediately.
+        local attempt=1 load_rc
+        while :; do
+            # A previous attempt may have died mid-load; never append to partial data.
+            if ! fence="$(truncate_target_table "$db" "$tbl" "$src_ai" "$ai_col")"; then
+                log_err "$db.$tbl: TRUNCATE on target failed (kept: $outdir)"
+                restore_saved_triggers "$db" "$trig_file" || true
+                return 1
+            fi
+
+            load_rc=0
+            run myloader \
+                --host="$DST_HOST" --user="$DST_USER" --password="$DST_PASS" \
+                --database="$db" --directory="$outdir" \
+                --threads="$DATA_THREADS" \
+                -q "$LOADER_QUEUE" \
+                --set-names=binary \
+                -v "$MYDUMPER_VERBOSITY" \
+                || load_rc=$?
+            (( load_rc == 0 )) && break
+            if (( load_rc >= 128 && attempt < MYLOADER_CRASH_RETRIES )); then
+                log_warn "$db.$tbl: myloader died (exit=$load_rc), retry $((attempt + 1))/$MYLOADER_CRASH_RETRIES"
+                ((attempt++)) || true
+                continue
+            fi
+            log_err "$db.$tbl: load failed (exit=$load_rc, attempts=$attempt, kept: $outdir)"
+            restore_saved_triggers "$db" "$trig_file" || true
+            return 1
+        done
+
+        if [[ -n "$ai_col" ]]; then
+            count_sql="SELECT COUNT(*) FROM \`$db\`.\`$tbl\` WHERE \`$ai_col\` < $fence;"
+        else
+            count_sql="SELECT COUNT(*) FROM \`$db\`.\`$tbl\`;"
+        fi
+        if ! actual="$(dst_client -N -B -e "$count_sql" </dev/null)"; then
+            log_err "$db.$tbl: COUNT(*) on target failed (kept: $outdir)"
+            restore_saved_triggers "$db" "$trig_file" || true
+            return 1
+        fi
 
         if [[ -z "$expected" ]]; then
             if (( DELETE_UNVERIFIED_DUMPS )); then
                 log_warn "$db.$tbl: no row count in dump metadata; target has $actual rows — continuing (DELETE_UNVERIFIED_DUMPS=1)"
             else
                 log_err "$db.$tbl: no row count in dump metadata; target has $actual rows — cannot verify, kept: $outdir"
+                restore_saved_triggers "$db" "$trig_file" || true
                 return 1
             fi
-        elif [[ "$expected" != "$actual" ]]; then
-            log_err "$db.$tbl: row count mismatch (dump=$expected, target=$actual) — kept: $outdir"
-            return 1
-        else
+        elif [[ "$expected" == "$actual" ]]; then
             log "$db.$tbl: $actual rows loaded and verified"
+        elif (( EXCLUDED_ONLY )) && [[ -z "$ai_col" ]] && (( actual > expected )); then
+            log_warn "$db.$tbl: dump=$expected, target=$actual — extra rows written by the application during the load (no AUTO_INCREMENT column to tell them apart)"
+        else
+            log_err "$db.$tbl: row count mismatch (dump=$expected, target=$actual) — kept: $outdir"
+            restore_saved_triggers "$db" "$trig_file" || true
+            return 1
         fi
+
+        # Not marked done when its triggers could not be put back: --resume then
+        # reloads the table and retries the restore from the kept backup.
+        restore_saved_triggers "$db" "$trig_file" || return 1
 
         date '+%Y-%m-%d %H:%M:%S' > "$(table_state_file "$db" "$tbl")"
         ((loaded++)) || true
@@ -1042,7 +1307,7 @@ phase_data_per_table() {
         fi
     done <<< "$tables"
 
-    log "$db: per-table data phase done — loaded=$loaded skipped(resume)=$skipped total=$total"
+    log "$db: per-table data phase done — loaded=$loaded excluded=$excluded skipped(resume)=$skipped total=$total"
 }
 
 ### --- Object counting (trigger/routine/event) -----------------------------
@@ -1065,27 +1330,33 @@ count_db_objects() {
 
 ### --- Objects phase --------------------------------------------------------
 
-# Drop existing triggers/routines/events in the target so re-runs are idempotent.
-drop_existing_objects() {
+# Object identities ("TRIGGER name", "PROCEDURE name", "FUNCTION name",
+# "EVENT name") in a schema on one side ("SRC" or "DST"), one per line, sorted.
+object_names() {
+    local side="$1" db="$2" client=dst_client
+    [[ "$side" == "SRC" ]] && client=src_client
+    "$client" -N -B -e "
+        SELECT CONCAT('TRIGGER ', trigger_name) FROM information_schema.triggers WHERE trigger_schema='$db';
+        SELECT CONCAT(routine_type, ' ', routine_name) FROM information_schema.routines WHERE routine_schema='$db';
+        SELECT CONCAT('EVENT ', event_name) FROM information_schema.events WHERE event_schema='$db';
+    " </dev/null | LC_ALL=C sort
+}
+
+# Drops on the target the triggers/routines/events that exist on the source, so
+# the import below replaces them with the source version. Target-only objects
+# are kept.
+drop_source_objects_on_target() {
     local db="$1"
-    log "$db: dropping existing triggers/routines/events in target"
+    log "$db: dropping on target the triggers/routines/events present on source (target-only ones kept)"
     if (( DRY_RUN )); then
-        log "[dry-run] would drop existing triggers/routines/events in $db"
+        log "[dry-run] would drop source-named triggers/routines/events in $db"
         return 0
     fi
 
     local drops
-    drops="$(dst_client -N -B -e "
-        SELECT CONCAT('DROP TRIGGER IF EXISTS \`$db\`.\`', trigger_name, '\`;')
-          FROM information_schema.triggers WHERE trigger_schema='$db';
-        SELECT CONCAT('DROP ', routine_type, ' IF EXISTS \`$db\`.\`', routine_name, '\`;')
-          FROM information_schema.routines WHERE routine_schema='$db';
-        SELECT CONCAT('DROP EVENT IF EXISTS \`$db\`.\`', event_name, '\`;')
-          FROM information_schema.events WHERE event_schema='$db';
-    " 2>/dev/null)"
-
+    drops="$(object_names SRC "$db" | awk -v db="$db" '{ printf "DROP %s IF EXISTS `%s`.`%s`;\n", $1, db, substr($0, length($1) + 2) }')"
     if [[ -n "$drops" ]]; then
-        dst_client -e "$drops" || log_warn "$db: some drops failed (may be harmless)"
+        dst_client -e "$drops" </dev/null || log_warn "$db: some drops failed (may be harmless)"
     fi
 }
 
@@ -1265,7 +1536,7 @@ phase_objects() {
     # --no-data: don't dump table rows
     # --no-schemas: don't dump CREATE TABLE statements (we already have them)
     # --triggers/--routines/--events: extract these object types
-    run mydumper \
+    run mydumper --defaults-file="$MYDUMPER_DEFAULTS_FILE" \
         --host="$SRC_HOST" --user="$SRC_USER" --password="$SRC_PASS" \
         --database="$db" --outputdir="$outdir" \
         --clear --no-data --no-schemas \
@@ -1298,7 +1569,7 @@ phase_objects() {
     sed -i -E 's/DEFINER=`[^`]+`@`[^`]+`//g' "$outdir"/*.sql 2>/dev/null || true
     sed -i -E "s/DEFINER='[^']+'@'[^']+'//g" "$outdir"/*.sql 2>/dev/null || true
 
-    drop_existing_objects "$db"
+    drop_source_objects_on_target "$db"
 
     local schema_charset
     schema_charset="$(resolve_schema_charset)"
@@ -1309,92 +1580,18 @@ phase_objects() {
         return 1
     fi
 
-    # Post-import verification
-    local dst_counts dst_trig dst_routines dst_events
-    dst_counts="$(count_db_objects DST "$db")"
-    dst_trig="$(awk 'NR==1' <<< "$dst_counts")"
-    dst_routines="$(awk 'NR==2' <<< "$dst_counts")"
-    dst_events="$(awk 'NR==3' <<< "$dst_counts")"
+    # Post-import verification: every source object must exist on the target.
+    local missing kept
+    missing="$(LC_ALL=C comm -23 <(object_names SRC "$db") <(object_names DST "$db"))"
+    kept="$(LC_ALL=C comm -13 <(object_names SRC "$db") <(object_names DST "$db") | grep -c . || true)"
+    log "$db: source had triggers=$src_trig routines=$src_routines events=$src_events; target-only objects kept: $kept"
 
-    log "$db: target has triggers=$dst_trig routines=$dst_routines events=$dst_events"
-    log "$db: source had  triggers=$src_trig routines=$src_routines events=$src_events"
-
-    local diff_trig=$(( src_trig - dst_trig ))
-    local diff_routines=$(( src_routines - dst_routines ))
-    local diff_events=$(( src_events - dst_events ))
-
-    if (( diff_trig != 0 || diff_routines != 0 || diff_events != 0 )); then
-        log_warn "$db: object count mismatch — triggers diff=$diff_trig routines diff=$diff_routines events diff=$diff_events"
+    if [[ -n "$missing" ]]; then
+        log_warn "$db: source objects missing on target: $(paste -sd, - <<< "$missing")"
         return 2   # non-fatal warning, propagated to migrate_db
     fi
 
-    log "$db: object counts match source — OK"
-    return 0
-}
-
-### --- Verification ---------------------------------------------------------
-
-verify_row_counts() {
-    local db="$1"
-
-    if (( SKIP_VERIFY )); then
-        log "$db: verification skipped (--skip-verify)"
-        return 0
-    fi
-    if (( DRY_RUN )); then
-        log "[dry-run] $db: row count verification skipped"
-        return 0
-    fi
-
-    log_step "$db | Verification: row count comparison"
-
-    local src_counts dst_counts
-    src_counts="$(src_client -N -B -e "
-        SELECT table_name, table_rows
-        FROM information_schema.tables
-        WHERE table_schema = '$db' AND table_type = 'BASE TABLE'
-        ORDER BY table_name;
-    ")"
-    dst_counts="$(dst_client -N -B -e "
-        SELECT table_name, table_rows
-        FROM information_schema.tables
-        WHERE table_schema = '$db' AND table_type = 'BASE TABLE'
-        ORDER BY table_name;
-    ")"
-
-    local mismatch_count=0 total_tables=0 report=""
-
-    while IFS=$'\t' read -r tbl src_rows; do
-        [[ -z "$tbl" ]] && continue
-        ((total_tables++)) || true
-        local dst_rows
-        dst_rows="$(awk -v t="$tbl" '$1==t {print $2}' <<< "$dst_counts")"
-        dst_rows="${dst_rows:-MISSING}"
-
-        if [[ "$dst_rows" == "MISSING" ]]; then
-            ((mismatch_count++)) || true
-            report+=$(printf '\n  MISSING: %s (source=%s)' "$tbl" "$src_rows")
-        elif [[ "$src_rows" != "$dst_rows" ]]; then
-            local diff=$(( src_rows > dst_rows ? src_rows - dst_rows : dst_rows - src_rows ))
-            local allowed=0
-            if (( ROW_COUNT_TOLERANCE_PCT > 0 && src_rows > 0 )); then
-                allowed=$(( src_rows * ROW_COUNT_TOLERANCE_PCT / 100 ))
-            fi
-            if (( diff > allowed )); then
-                ((mismatch_count++)) || true
-                report+=$(printf '\n  DRIFT:   %s (source=%s, target=%s, diff=%s)' \
-                    "$tbl" "$src_rows" "$dst_rows" "$diff")
-            fi
-        fi
-    done <<< "$src_counts"
-
-    if (( mismatch_count > 0 )); then
-        log_warn "$db: $mismatch_count of $total_tables tables have mismatches:$report"
-        log_warn "$db: NOTE — information_schema.table_rows is an estimate for InnoDB; small differences may be normal"
-        return 1
-    fi
-
-    log "$db: $total_tables tables verified, row counts match"
+    log "$db: all source objects present on target — OK"
     return 0
 }
 
@@ -1410,30 +1607,50 @@ migrate_db() {
         return 0
     fi
 
+    # A new (non --resume) run invalidates the completion marker of an earlier
+    # run: if this run fails, --resume must not skip the DB as complete. Phase 2
+    # per-table markers go too (phase 1 clears its own in the schema phase).
+    if ! (( RESUME || DRY_RUN )); then
+        rm -f "$(state_file_for "$db")"
+        (( EXCLUDED_ONLY )) && rm -f "$STATE_DIR/$db$STATE_SUFFIX"/*.done
+    fi
+
     log_step "$db | MIGRATION STARTING"
     alarm "$db - Migration started"
 
     db_start="$(date +%s)"
     local phase_start phase_end
 
+    if (( EXCLUDED_ONLY )); then
+        # Phase 2: only the excluded tables' data. Schema/objects of the DB stay as
+        # phase 1 left them; mark_done writes <db>.excluded.done.
+        DURATION_SCHEMA["$db"]=0
+        DURATION_OBJECTS["$db"]=0
+        phase_start="$(date +%s)"
+        if ! phase_data_per_table "$db"; then
+            DB_STATUS["$db"]="FAILED"
+            DB_FAIL_REASON["$db"]="Phase 2 (excluded tables) failed"
+            log_err "$db: phase 2 failed, moving to next database"
+            alarm "$db - ERROR: Phase 2 (excluded tables) failed"
+            return 1
+        fi
+        phase_end="$(date +%s)"
+        DURATION_DATA["$db"]=$((phase_end - phase_start))
+        DURATION_TOTAL["$db"]=$((phase_end - db_start))
+        DB_STATUS["$db"]="OK"
+        mark_done "$db"
+        log "$db: phase 2 complete ($(human_seconds "${DURATION_TOTAL[$db]}"))"
+        alarm "$db - Phase 2 complete, duration: $(human_seconds "${DURATION_TOTAL[$db]}")"
+        return 0
+    fi
+
     if (( ONLY_OBJECTS )); then
         log "$db: --only-objects mode — skipping schema and data phases"
         DURATION_SCHEMA["$db"]=0
         DURATION_DATA["$db"]=0
     else
-        # Per-table mode checks space per table; the whole-DB check would demand
-        # data+index of the entire DB even though only one table is on disk at a time.
-        if ! (( PER_TABLE )) && ! check_disk_space "$db"; then
-            DB_STATUS["$db"]="FAILED"
-            DB_FAIL_REASON["$db"]="Insufficient disk space"
-            log_err "$db: insufficient disk space, skipping"
-            alarm "$db - ERROR: Insufficient disk space"
-            return 1
-        fi
-
-        # Per-table --resume must not re-run the schema phase: it drops every
-        # target table, including ones already loaded and verified.
-        if (( PER_TABLE && RESUME )) && [[ -f "$(schema_state_file "$db")" ]]; then
+        # --resume must not re-run the schema phase on top of loaded tables.
+        if (( RESUME )) && [[ -f "$(schema_state_file "$db")" ]]; then
             log "$db: schema already imported (--resume), keeping loaded tables"
             DURATION_SCHEMA["$db"]=0
         else
@@ -1447,8 +1664,9 @@ migrate_db() {
             fi
             phase_end="$(date +%s)"
             DURATION_SCHEMA["$db"]=$((phase_end - phase_start))
-            if (( PER_TABLE )) && ! (( DRY_RUN )); then
-                # Fresh schema = empty tables: forget per-table progress of earlier runs.
+            if ! (( DRY_RUN )); then
+                # New run: forget per-table progress of earlier phase 1 runs. Phase 2
+                # state stays valid: excluded tables keep their target rows here.
                 mkdir -p "$STATE_DIR/$db"
                 rm -f "$STATE_DIR/$db"/*.done
                 date '+%Y-%m-%d %H:%M:%S' > "$(schema_state_file "$db")"
@@ -1456,13 +1674,7 @@ migrate_db() {
         fi
 
         phase_start="$(date +%s)"
-        local data_rc=0
-        if (( PER_TABLE )); then
-            phase_data_per_table "$db" || data_rc=$?
-        else
-            phase_data "$db" || data_rc=$?
-        fi
-        if (( data_rc != 0 )); then
+        if ! phase_data_per_table "$db"; then
             DB_STATUS["$db"]="FAILED"
             DB_FAIL_REASON["$db"]="Data phase failed"
             log_err "$db: data phase failed, moving to next database"
@@ -1494,30 +1706,11 @@ migrate_db() {
     db_end="$(date +%s)"
     DURATION_TOTAL["$db"]=$((db_end - db_start))
 
-    if (( ONLY_OBJECTS )); then
-        # In --only-objects mode, skip row count verification (data wasn't touched).
-        # Do NOT mark_done — schema/data still need a complete OK from a full run.
-        if [[ "${DB_STATUS[$db]:-}" != "WARNING" ]]; then
-            DB_STATUS["$db"]="OK"
-        fi
-    elif (( PER_TABLE )); then
-        # Every table was already checked with an exact COUNT(*) against its dump;
-        # the information_schema estimate comparison would only add false alarms.
-        if [[ "${DB_STATUS[$db]:-}" != "WARNING" ]]; then
-            DB_STATUS["$db"]="OK"
-            mark_done "$db"
-        fi
-    else
-        if ! verify_row_counts "$db"; then
-            DB_STATUS["$db"]="WARNING"
-            DB_FAIL_REASON["$db"]="Row count mismatch (data migrated, manual review recommended)"
-            alarm "$db - WARNING: Row count mismatch, manual review needed"
-        else
-            if [[ "${DB_STATUS[$db]:-}" != "WARNING" ]]; then
-                DB_STATUS["$db"]="OK"
-                mark_done "$db"
-            fi
-        fi
+    if [[ "${DB_STATUS[$db]:-}" != "WARNING" ]]; then
+        DB_STATUS["$db"]="OK"
+        # --only-objects does not mark_done: schema/data still need a full run.
+        # Every table was already checked against its dump row count.
+        (( ONLY_OBJECTS )) || mark_done "$db"
     fi
 
     log "$db: migration complete ($(human_seconds "${DURATION_TOTAL[$db]}"))"
@@ -1594,8 +1787,9 @@ main() {
     log "  Directory   : $LOCAL_DIR"
     log "  Databases   : ${SELECTED_DBS[*]}"
     log "  Tuning      : schema_threads=$SCHEMA_THREADS data_threads=$DATA_THREADS rows=$DUMP_ROWS queue=$LOADER_QUEUE lock_mode=$DUMP_LOCK_MODE no_locks=$NO_LOCKS_FLAG long_query_guard=${LONG_QUERY_GUARD}s kill_long_queries=$KILL_LONG_QUERIES schema_charset=$SCHEMA_IMPORT_CHARSET"
-    log "  Per-table   : per_table=$PER_TABLE delete_after_load=$DELETE_DUMP_AFTER_LOAD delete_unverified=$DELETE_UNVERIFIED_DUMPS table_disk_factor=$TABLE_DISK_SAFETY_FACTOR"
-    log "  Flags       : dry-run=$DRY_RUN | resume=$RESUME | skip-verify=$SKIP_VERIFY | skip-version-check=$SKIP_VERSION_CHECK | only-objects=$ONLY_OBJECTS"
+    log "  Per-table   : delete_after_load=$DELETE_DUMP_AFTER_LOAD delete_unverified=$DELETE_UNVERIFIED_DUMPS table_disk_factor=$TABLE_DISK_SAFETY_FACTOR compress=${DUMP_COMPRESS:-none} datadir_factor=$DATADIR_SAFETY_FACTOR myloader_crash_retries=$MYLOADER_CRASH_RETRIES"
+    log "  Exclude     : regex='$DATA_EXCLUDE_REGEX' tables=${#DATA_EXCLUDE_TABLES[@]} (phase 1 keeps their target rows; phase 2 = --excluded-only)"
+    log "  Flags       : dry-run=$DRY_RUN | resume=$RESUME | skip-version-check=$SKIP_VERSION_CHECK | only-objects=$ONLY_OBJECTS | excluded-only=$EXCLUDED_ONLY"
     log "=============================================="
 
     check_dependencies
@@ -1603,8 +1797,17 @@ main() {
     discover_and_validate
 
     mkdir -p "$LOCAL_DIR" "$STATE_DIR"
+    : > "$MYDUMPER_DEFAULTS_FILE"
     cd "$LOCAL_DIR"
     log "Changed working directory to $LOCAL_DIR"
+
+    case "$DST_HOST" in
+        localhost|127.0.0.1|::1)
+            DST_DATADIR="$(dst_client -N -B -e "SELECT @@datadir;" </dev/null)" || DST_DATADIR=""
+            [[ -d "$DST_DATADIR" ]] || DST_DATADIR=""
+            ;;
+    esac
+    log "Target datadir space check: ${DST_DATADIR:-disabled (target not on this host)}"
 
     alarm "Migration started: ${SELECTED_DBS[*]} | $SRC_VERSION_RAW -> $DST_VERSION_RAW"
 
