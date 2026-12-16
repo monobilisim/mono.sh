@@ -3,7 +3,7 @@
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-VERSION=v2.6.0
+VERSION=v2.6.1
 
 #shellcheck disable=SC2034
 SCRIPT_NAME="monofon-health"
@@ -47,9 +47,26 @@ containsElement() {
     return 1
 }
 
+function service_is_running() {
+    # freepbx.service (Type=oneshot, RemainAfterExit=yes) and the LSB asterisk.service
+    # only run the start command and stay "active (exited)" after Asterisk crashes,
+    # so their status says nothing about Asterisk. Ask Asterisk itself instead;
+    # a hung Asterisk that doesn't answer in time is treated as down too.
+    if [[ "$1" == "freepbx" || "$1" == "asterisk" ]]; then
+        timeout 15 asterisk -rx "core show uptime" 2>/dev/null | grep -q "System uptime"
+        return
+    fi
+
+    if [ "$is_old" == "0" ]; then
+        systemctl status "$1" >/dev/null
+    else
+        service "$1" status >/dev/null
+    fi
+}
+
 function check_service() {
     if [ "$is_old" == "0" ]; then
-        if systemctl status "$1" >/dev/null; then
+        if service_is_running "$1"; then
             alarm_check_up "$1" "Service $1 started running again at $IDENTIFIER" "service"
             print_colour "$1" "running"
         else
@@ -74,7 +91,7 @@ function check_service() {
             fi
         fi
     else
-        if service "$1" status >/dev/null; then
+        if service_is_running "$1"; then
             alarm_check_up "$1" "Service $1 started running again at $IDENTIFIER" "service"
             print_colour "$1" "running"
         else
